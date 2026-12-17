@@ -1,6 +1,6 @@
 {
   "managed_by": "kochengsdex-web-control-panel",
-  "template_version": 44,
-  "runner_sha256": "472ccff65739b9226f53c25623ca0b5803f69a03e0d65b95698be1450b43c82f",
-  "installed_at": "2026-12-15T09:55:40+00:00"
+  "template_version": 45,
+  "runner_sha256": "f57c4b5673d80ac8cc0a917896dba9dc5fdb2ee7f63deb9859d599acaae1a610",
+  "installed_at": "2026-12-17T13:08:50+00:00"
 }

@@ -31,7 +31,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.22.0"
+AGENT_VERSION = "1.22.1"
 # FFmpeg global sesi RDP (build Windows Gyan Doshi essentials, terpin
 # versi + SHA256). Instalasi utama dilakukan setup.ps1 ke direktori
 # mesin ini sebelum runner distart; konstanta di sini adalah jalur
@@ -1423,6 +1423,32 @@ def _process_time_ticks(pid: int) -> int | None:
         return None
 
 
+class _DependencyZipStream:
+    """ZIP non-seekable: header tidak ditulis ulang, SHA dihitung sambil menulis."""
+
+    def __init__(self, output, limit):
+        import hashlib
+
+        self.output = output
+        self.digest = hashlib.sha256()
+        self.size = 0
+        self.limit = limit
+
+    def write(self, data):
+        if self.size + len(data) > self.limit:
+            raise RuntimeError("Cache dependency melebihi batas ukuran ZIP.")
+        written = self.output.write(data)
+        self.digest.update(data)
+        self.size += written
+        return written
+
+    def tell(self):
+        return self.size
+
+    def flush(self):
+        self.output.flush()
+
+
 class KochRunner:
     def __init__(self, config: dict):
         self.config = config
@@ -1461,6 +1487,7 @@ class KochRunner:
         self._preferred_node_major: int | None = None
         self._preferred_python_version: str | None = None
         self._deps_cache_enabled = bool(config.get("deps_cache_enabled", True))
+        self._deps_watchers = threading.BoundedSemaphore(2)
         self._deps_cache_max_mb = int(config.get("deps_cache_max_mb") or 512)
         self._cpu_sample: tuple[int, float, int] | None = None  # (pid, monotonic, ticks 100ns)
         self._stdin_lock = threading.Lock()
@@ -3530,7 +3557,45 @@ class KochRunner:
             shutil.rmtree(temp_root, ignore_errors=True)
             shutil.rmtree(old, ignore_errors=True)
 
-    def _upload_deps_chunked(self, temp_zip: Path, params: dict) -> dict:
+    def _watch_deps_upload(self, upload_id, state_path, archive_sha, chunk_count):
+        # Pemantauan tidak menahan lock instalasi ataupun startup bot.
+        if not self._deps_watchers.acquire(blocking=False):
+            self.emit("Cache diterima panel; pemantauan finalisasi lain sedang aktif.")
+            return
+        try:
+            self._poll_deps_upload(upload_id, state_path, archive_sha, chunk_count)
+        except Exception as exc:
+            self.emit(f"Status finalisasi cache belum terkonfirmasi ({type(exc).__name__}).", "stderr")
+        finally:
+            self._deps_watchers.release()
+
+    def _poll_deps_upload(self, upload_id, state_path, archive_sha, chunk_count):
+        for attempt in range(90):
+            if self._shutdown.wait(min(20, 3 + attempt * 2)):
+                return
+            try:
+                status = self.panel.call("GET", f"/api/agent3/deps/upload/status?upload_id={upload_id}", timeout=15)
+            except PanelHttpError as exc:
+                if exc.status in (401, 403, 404):
+                    break
+                continue
+            if status.get("state") == "complete" and status.get("cache_key"):
+                if status.get("sha256") and status["sha256"] != archive_sha:
+                    self.emit("Checksum cache dependency berbeda setelah finalisasi.", "stderr")
+                    return
+                self.emit(f"Cache dependency terverifikasi dan metadata tersimpan: chunk {chunk_count}/{chunk_count} (100%).")
+                try:
+                    if json.loads(state_path.read_text(encoding="utf-8")).get("upload_id") == upload_id:
+                        state_path.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
+                return
+            if status.get("state") == "failed":
+                self.emit("Finalisasi cache dependency gagal; status upload disimpan untuk resume.", "stderr")
+                return
+        self.emit("Finalisasi cache dependency belum terkonfirmasi oleh panel.", "stderr")
+
+    def _upload_deps_chunked(self, temp_zip: Path, params: dict, archive_sha: str | None = None) -> dict:
         """Upload arsip besar secara bertahap/resumable ke panel.
 
         Arsip dipecah menjadi chunk 8 MB; setiap chunk diverifikasi
@@ -3543,11 +3608,12 @@ class KochRunner:
         import hashlib as _hashlib
 
         total_size = temp_zip.stat().st_size
-        digest = _hashlib.sha256()
-        with temp_zip.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(block)
-        archive_sha = digest.hexdigest()
+        if archive_sha is None:
+            digest = _hashlib.sha256()
+            with temp_zip.open("rb") as handle:
+                for block in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(block)
+            archive_sha = digest.hexdigest()
         chunk_size = DEPS_UPLOAD_CHUNK_SIZE_BYTES
         chunk_count = -(-total_size // chunk_size)
         state_path = Path(self.config.get("config_dir") or ".") / f"deps-upload-{archive_sha[:16]}.json"
@@ -3556,11 +3622,15 @@ class KochRunner:
         if state_path.is_file():
             try:
                 saved_state = json.loads(state_path.read_text(encoding="utf-8"))
-                if saved_state.get("sha256") == archive_sha and saved_state.get("upload_id"):
+                if (saved_state.get("sha256") == archive_sha and saved_state.get("upload_id")
+                        and saved_state.get("params", params) == params):
                     upload_id = str(saved_state["upload_id"])
                     status = self.panel.call(
                         "GET", f"/api/agent3/deps/upload/status?upload_id={upload_id}", timeout=30
                     )
+                    if status.get("state") == "complete" or status.get("chunk_count", chunk_count) != chunk_count:
+                        # Lookup sudah miss: sesi lama yang selesai bukan bukti bahwa objek masih ada.
+                        raise ValueError("Sesi upload lama tidak dapat dipakai kembali")
                     received = {int(i) for i in (status.get("received_chunks") or [])}
                     self.emit(
                         f"Upload cache dependency dilanjutkan: {len(received)}/{chunk_count} chunk sudah di panel."
@@ -3582,7 +3652,7 @@ class KochRunner:
                 raise RuntimeError(f"Panel menolak memulai upload cache: {init.get('error') or 'respons tidak valid'}")
             upload_id = str(init["upload_id"])
             state_path.parent.mkdir(parents=True, exist_ok=True)
-            state_path.write_text(json.dumps({"upload_id": upload_id, "sha256": archive_sha}), encoding="utf-8")
+            state_path.write_text(json.dumps({"upload_id": upload_id, "sha256": archive_sha, "params": params}), encoding="utf-8")
         with temp_zip.open("rb") as handle:
             for index in range(chunk_count):
                 if index in received:
@@ -3595,10 +3665,13 @@ class KochRunner:
                 while True:
                     attempts += 1
                     try:
-                        self.panel.upload_bytes("/api/agent3/deps/upload/chunk", data, headers=headers, timeout=300)
-                        if (index + 1) % 4 == 0 or index + 1 == chunk_count:
-                            pct = round((index + 1) * 100 / chunk_count)
-                            self.emit(f"Mengunggah cache dependency: chunk {index + 1}/{chunk_count} ({pct}%)...")
+                        ack = self.panel.upload_bytes("/api/agent3/deps/upload/chunk", data, headers=headers, timeout=300)
+                        if not ack.get("ok"):
+                            raise RuntimeError("Panel tidak mengonfirmasi chunk dependency.")
+                        received.add(index)
+                        if len(received) % 4 == 0 or len(received) == chunk_count:
+                            self.emit(f"Mengunggah cache dependency: {len(received)}/{chunk_count} chunk diterima panel.")
+                        del data
                         break
                     except PanelHttpError as exc:
                         transient = exc.status == 0 or exc.status == 429 or exc.status >= 500
@@ -3612,9 +3685,22 @@ class KochRunner:
                                 raise
                             continue
                         raise
+        # Complete panel sekarang hanya merakit+memverifikasi arsip lalu
+        # memfinalisasi ke cloud di latar belakang panel, jadi responsnya
+        # cepat. Timeout tetap longgar untuk arsip terbesar (perakitan
+        # lokal), tetapi tidak lagi menunggu unggahan cloud bermenit-menit
+        # di dalam satu request yang tampak menggantung di 100%.
+        self.emit("Memverifikasi ukuran dan checksum arsip dependency di panel...")
         result = self.panel.call(
-            "POST", "/api/agent3/deps/upload/complete", {"upload_id": upload_id}, timeout=900
+            "POST", "/api/agent3/deps/upload/complete", {"upload_id": upload_id}, timeout=300
         )
+        if not result.get("ok"):
+            return result
+        if result.get("queued"):
+            threading.Thread(target=self._watch_deps_upload, args=(upload_id, state_path, archive_sha, chunk_count),
+                             name="deps-upload-status", daemon=True).start()
+            return result
+        self.emit(f"Cache dependency selesai: chunk {chunk_count}/{chunk_count} (100%).")
         try:
             state_path.unlink(missing_ok=True)
         except OSError:
@@ -3641,57 +3727,91 @@ class KochRunner:
         # sama sekali (hemat waktu/disk RDP) — package.json/lockfile tetap
         # tersimpan sebagai source dan dipakai untuk instalasi efisien.
         total_bytes = 0
-        for dirpath, dirnames, filenames in os.walk(target):
-            if runtime == "python":
-                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
-            for name in filenames:
-                try:
-                    total_bytes += (Path(dirpath) / name).stat().st_size
-                except OSError:
-                    continue
+        # Gunakan hasil scan yang sama untuk batas ukuran dan isi ZIP.
+        # DirEntry memakai metadata enumerasi Windows tanpa stat tambahan.
+        self.emit(f"Memindai dependency {runtime} dan menghitung ukuran...")
+        files = []
+        pending = [(target, target.name)]
+        try:
+            while pending and total_bytes <= limit:
+                directory, prefix = pending.pop()
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.is_symlink():
+                            continue
+                        rel = f"{prefix}/{entry.name}"
+                        if entry.is_dir(follow_symlinks=False):
+                            if runtime == "python" and entry.name == "__pycache__":
+                                continue
+                            if os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes & 0x400:
+                                continue
+                            pending.append((entry.path, rel))
+                        elif entry.is_file(follow_symlinks=False):
+                            if runtime == "python" and entry.name.endswith(".pyc") and os.path.isfile(entry.path[:-1]):
+                                continue  # pertahankan paket bytecode-only
+                            total_bytes += entry.stat(follow_symlinks=False).st_size
+                            if total_bytes > limit:
+                                break
+                            files.append((entry.path, rel))
+                            if len(files) > 200000:
+                                self.emit("Jumlah file cache dependency melebihi batas panel.", "stderr")
+                                return
+        except OSError as exc:
+            self.emit(f"Cache dependency {runtime} gagal dipindai: {exc}", "stderr")
+            return
         if total_bytes > limit:
             self.emit(
-                f"Backup cache dependency {runtime} dilewati: ukuran folder {total_bytes / 1048576:.0f} MB "
+                f"Backup cache dependency {runtime} dilewati: ukuran folder "
                 f"melebihi batas {self._deps_cache_max_mb} MB. Source, lockfile, dan data penting tetap "
                 "tersimpan; dependency akan dipasang dari lockfile bila diperlukan.",
                 "stderr",
             )
             return
         self.emit(
-            f"Mengunggah cache dependency {runtime} ke cloud ({total_bytes / 1048576:.1f} MB)..."
+            f"Menyiapkan arsip cache dependency {runtime} ({len(files)} file, {total_bytes / 1048576:.1f} MiB)..."
         )
         try:
-            with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-                archived_files = 0
-                for path in target.rglob("*"):
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    rel = path.relative_to(base).as_posix()
-                    if "/__pycache__/" in f"/{rel}/" and runtime == "python":
-                        continue
-                    archive.write(path, rel)
-                    archived_files += 1
-                    if archived_files % 1000 == 0:
-                        self.emit(
-                            f"Menyiapkan arsip cache dependency... ({archived_files} file, "
-                            f"{temp_zip.stat().st_size / 1048576:.0f} MB)"
-                        )
-                    if temp_zip.stat().st_size > limit:
-                        raise RuntimeError(f"Cache dependency melebihi batas {self._deps_cache_max_mb} MB.")
             params = self._deps_cache_params(runtime, base)
             if not params.get("runtime_version"):
                 return
-            if temp_zip.stat().st_size > DEPS_UPLOAD_CHUNK_THRESHOLD_BYTES:
-                result = self._upload_deps_chunked(temp_zip, params)
+            level = 1 if runtime == "python" else 6
+            compressed = (".zip", ".gz", ".xz", ".bz2", ".whl", ".png", ".jpg", ".jpeg", ".webp", ".woff2", ".zst")
+            last_report = time.monotonic()
+            with temp_zip.open("xb", buffering=256 * 1024) as output, zipfile.ZipFile(
+                stream := _DependencyZipStream(output, limit), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=level
+            ) as archive:
+                for archived_files, (path, rel) in enumerate(files, 1):
+                    if os.path.islink(path):
+                        raise RuntimeError("Dependency berubah saat menyiapkan arsip.")
+                    stored = runtime == "python" and rel.lower().endswith(compressed)
+                    archive.write(path, rel, compress_type=zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
+                    if archived_files % 250 == 0 and time.monotonic() - last_report >= 2:
+                        last_report = time.monotonic()
+                        self.emit(
+                            f"Menyiapkan arsip cache dependency... ({archived_files}/{len(files)} file, "
+                            f"{stream.size / 1048576:.1f} MiB)"
+                        )
+            del files, archive
+            archive_size = temp_zip.stat().st_size
+            if archive_size != stream.size:
+                raise RuntimeError("Ukuran ZIP tidak sesuai.")
+            sha = stream.digest.hexdigest()
+            self.emit(f"Mengunggah cache dependency {runtime} ke panel ({archive_size / 1048576:.1f} MiB)...")
+            if archive_size > DEPS_UPLOAD_CHUNK_THRESHOLD_BYTES:
+                result = self._upload_deps_chunked(temp_zip, params, sha)
             else:
                 result = self.panel.upload_file(
-                    f"/api/agent3/deps/upload?{urlencode(params)}",
+                    f"/api/agent3/deps/upload?{urlencode({**params, 'sha256': sha})}",
                     temp_zip,
                     timeout=900,
                 )
-            if result.get("ok"):
-                self.emit(f"Cache dependency {runtime} disimpan ke cloud untuk sesi berikutnya.")
-            else:
+            if result.get("ok") and (result.get("sha256", sha) != sha or result.get("size_bytes", archive_size) != archive_size):
+                raise RuntimeError("Checksum atau ukuran arsip berbeda setelah upload.")
+            if result.get("ok") and result.get("queued"):
+                self.emit(f"Cache dependency {runtime} diterima panel; finalisasi ke cloud berjalan di latar belakang.")
+            elif result.get("ok") and archive_size <= DEPS_UPLOAD_CHUNK_THRESHOLD_BYTES:
+                self.emit(f"Cache dependency {runtime} terverifikasi, metadata tersimpan (100%).")
+            elif not result.get("ok"):
                 self.emit(f"Cache dependency tidak tersimpan: {result.get('error') or 'ditolak panel'}", "stderr")
         except PanelHttpError as exc:
             if exc.status in (400, 401, 403):
@@ -4395,6 +4515,12 @@ class KochRunner:
         self.emit(f"Bot process exited with code {code}{signal_note}.")
 
     def stop_bot(self) -> None:
+        # Stop eksplisit (perintah user / stop-check) adalah keputusan akhir
+        # untuk sesi ini: auto-start TIDAK boleh menyalakan bot kembali
+        # setelahnya. Tanpa ini, loop utama meluncurkan auto-start lagi
+        # begitu start yang terinterupsi selesai — status yang semula
+        # STOPPED berubah kembali menjadi preparing/starting sendiri.
+        self._auto_start_done = True
         self._active_session = None
         with self._bot_lock:
             proc = self._bot_proc
@@ -4911,6 +5037,14 @@ class KochRunner:
             self._session_delete_in_progress = False
 
     def run_command(self, command: dict, config: dict) -> None:
+        if str(command.get("type") or "") == "start":
+            # Start eksplisit pengguna adalah niat baru: siklus auto-start
+            # di-reset agar kegagalan start ini boleh dicoba ulang oleh
+            # auto-start sesuai konfigurasi (tetapi Stop setelahnya tetap
+            # menekan auto-start lewat stop_bot).
+            self._auto_start_done = False
+            self._auto_start_attempts = 0
+            self._auto_start_next_at = 0.0
         self._preferred_node_major = coerce_node_major(config.get("node_version"))
         _py = str(config.get("python_version") or "")
         self._preferred_python_version = _py if _py in PYTHON_VERSION_CHOICES else None
