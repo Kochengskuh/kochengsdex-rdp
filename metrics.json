@@ -4,7 +4,7 @@
   "run_id": "50060351458",
   "cpu_load_percent": 4,
   "ram_total_bytes": 8584425472,
-  "ram_free_bytes": 5870387200,
-  "disk_free_bytes": 24853196800,
-  "metrics_at": "2026-12-17T17:20:47.0896941Z"
+  "ram_free_bytes": 5868752896,
+  "disk_free_bytes": 24853131264,
+  "metrics_at": "2026-12-17T17:21:05.3133312Z"
 }
