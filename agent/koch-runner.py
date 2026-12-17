@@ -935,7 +935,7 @@ def parse_ffmpeg_version(text: str) -> tuple[int, ...] | None:
     'ffmpeg version 9.1-essentials_build-...'). Build git/master
     ('N-117707-g...') tidak cocok pola ini dan dianggap tidak
     memenuhi pin — disengaja agar instalasi terpin yang dipakai."""
-    match = re.search(r"ffmpeg version (\d+(?:\.\d+)+)", text or "")
+    match = re.search(r"(?:ffmpeg|ffprobe) version n?(\d+(?:\.\d+)+)", text or "")
     if not match:
         return None
     return tuple(int(part) for part in match.group(1).split("."))
@@ -948,7 +948,11 @@ def _ffmpeg_version_tuple(exe: str | Path) -> tuple[int, ...] | None:
         )
     except Exception:
         return None
-    return parse_ffmpeg_version((out.stdout or "") + (out.stderr or ""))
+    if out.returncode:
+        return None
+    text = (out.stdout or "") + (out.stderr or "")
+    expected = "ffprobe" if Path(exe).stem.lower() == "ffprobe" else "ffmpeg"
+    return parse_ffmpeg_version(text) if text.startswith(expected + " version ") else None
 
 
 def _ffmpeg_version_satisfies(version: tuple[int, ...] | None) -> bool:
@@ -960,14 +964,38 @@ def _ffmpeg_version_satisfies(version: tuple[int, ...] | None) -> bool:
 
 
 def ffmpeg_ready_in(bin_dir: Path) -> bool:
-    """True bila ffmpeg.exe + ffprobe.exe ada di bin_dir dan versi
-    ffmpeg memenuhi pin. Tidak menjalankan ffprobe di sini — _ensure
-    memverifikasi ffprobe terpisah saat jalur PATH yang ditemukan."""
+    """Kedua program harus bisa dijalankan, bukan sekadar ada di disk."""
     ffmpeg_exe = bin_dir / "ffmpeg.exe"
     ffprobe_exe = bin_dir / "ffprobe.exe"
     if not ffmpeg_exe.is_file() or not ffprobe_exe.is_file():
         return False
-    return _ffmpeg_version_satisfies(_ffmpeg_version_tuple(ffmpeg_exe))
+    return all(_ffmpeg_version_satisfies(_ffmpeg_version_tuple(p)) for p in (ffmpeg_exe, ffprobe_exe))
+
+
+def _download_ffmpeg(path: Path, shutdown, emit) -> None:
+    # Rilis vendor yang sama melalui dua host; kedua arsip wajib cocok dengan pin.
+    mirror = (f"https://github.com/GyanD/codexffmpeg/releases/download/{FFMPEG_VERSION}/"
+              f"ffmpeg-{FFMPEG_VERSION}-essentials_build.zip")
+    urls = (FFMPEG_ZIP_URL, mirror, mirror)
+    for attempt, url in enumerate(urls, 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "KochengRunner"})
+            with urllib.request.urlopen(req, timeout=45) as response, path.open("wb") as out:
+                while block := response.read(1024 * 1024):
+                    if out.tell() + len(block) > 256 * 1024 * 1024:
+                        raise RuntimeError("Arsip FFmpeg melebihi batas ukuran")
+                    out.write(block)
+            if _sha256_of(path) != FFMPEG_ZIP_SHA256:
+                raise RuntimeError("Checksum FFmpeg tidak sesuai pin")
+            return
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt == len(urls) or (isinstance(exc, urllib.error.HTTPError)
+                                        and exc.code not in (408, 429, 500, 502, 503, 504)):
+                raise
+            delay = 2 ** attempt
+            emit(f"Unduhan FFmpeg gagal ({exc}); coba lagi {attempt + 1}/3 dalam {delay} detik.", "stderr")
+            if shutdown.wait(delay):
+                raise RuntimeError("Runner dihentikan") from exc
 
 
 def _sha256_of(path: Path) -> str:
@@ -991,18 +1019,22 @@ def install_ffmpeg_zip(zip_path: Path, bin_dir: Path) -> bool:
         if _sha256_of(zip_path) != FFMPEG_ZIP_SHA256:
             return False
         wanted = {"ffmpeg.exe", "ffprobe.exe"}
-        found: dict[str, bytes] = {}
+        found = {}
         with zipfile.ZipFile(zip_path) as archive:
             for info in archive.infolist():
                 normalized = info.filename.replace("\\", "/").lower()
                 leaf = normalized.rsplit("/", 1)[-1]
                 if leaf in wanted and "/bin/" in normalized:
-                    found[leaf] = archive.read(info)
-        if set(found) != wanted:
-            return False
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        for leaf, data in found.items():
-            (bin_dir / leaf).write_bytes(data)
+                    found[leaf] = info
+            if set(found) != wanted:
+                return False
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=bin_dir) as tmp:
+                for leaf, info in found.items():
+                    with archive.open(info) as src, (Path(tmp) / leaf).open("xb") as out:
+                        shutil.copyfileobj(src, out, 1024 * 1024)
+                for leaf in found:
+                    (Path(tmp) / leaf).replace(bin_dir / leaf)
         return True
     except Exception:
         return False
@@ -1680,45 +1712,43 @@ class KochRunner:
         console: bot tetap distart, fitur ffmpeg-nya yang gagal —
         sesi tidak boleh mati karena unduhan opsional ini.
         """
-        if self._ffmpeg_ensure_attempted:
-            return
-        self._ffmpeg_ensure_attempted = True
         try:
             for bin_dir in self._ffmpeg_bin_dirs():
                 if ffmpeg_ready_in(bin_dir):
+                    self._ffmpeg_ensure_attempted = True
+                    self._media_bin = bin_dir
                     self.emit(f"FFmpeg {FFMPEG_VERSION} siap di {bin_dir}.")
                     return
-            path_value = self._child_env().get("PATH", "")
-            ffmpeg_found = shutil.which("ffmpeg", path=path_value or None)
-            ffprobe_found = shutil.which("ffprobe", path=path_value or None)
-            if (
-                ffmpeg_found
-                and ffprobe_found
-                and _ffmpeg_version_satisfies(_ffmpeg_version_tuple(ffmpeg_found))
-                and _ffmpeg_version_tuple(ffprobe_found) is not None
-            ):
-                self.emit(f"FFmpeg dari PATH sesi dipakai ({ffmpeg_found}).")
+            windows = sys.platform.startswith("win")
+            for entry in self._child_env().get("PATH", "").split(os.pathsep):
+                if not os.path.isabs(entry):
+                    continue
+                tools = [Path(entry) / (name + (".exe" if windows else "")) for name in ("ffmpeg", "ffprobe")]
+                if not all(p.is_file() for p in tools):
+                    continue
+                versions = [_ffmpeg_version_tuple(p) for p in tools]
+                if all(versions) and (not windows or all(map(_ffmpeg_version_satisfies, versions))):
+                    self._media_bin = Path(entry)
+                    self.emit(f"FFmpeg dan FFprobe dari PATH sesi dipakai ({entry}).")
+                    return
+            if not windows:
+                self.emit("WARNING: FFmpeg/FFprobe sistem tidak tersedia di PATH.", "stderr")
                 return
+            if self._ffmpeg_ensure_attempted:
+                return
+            self._ffmpeg_ensure_attempted = True
             self.emit("FFmpeg belum tersedia; mengunduh build terpin Kochengsdex ...")
             targets = self._ffmpeg_bin_dirs()
             last_error: Exception | None = None
-            for target in targets:
-                try:
-                    with tempfile.TemporaryDirectory(prefix="koch-ffmpeg-") as tmp:
-                        zip_path = Path(tmp) / "ffmpeg.zip"
-                        request = urllib.request.Request(
-                            FFMPEG_ZIP_URL, headers={"User-Agent": "KochengRunner"}
-                        )
-                        with urllib.request.urlopen(request, timeout=600) as response, zip_path.open("wb") as out:
-                            shutil.copyfileobj(response, out, length=1024 * 1024)
-                        if not install_ffmpeg_zip(zip_path, target):
-                            raise RuntimeError("checksum FFmpeg tidak cocok dengan pin")
-                    if ffmpeg_ready_in(target):
+            with tempfile.TemporaryDirectory(prefix="koch-ffmpeg-") as tmp:
+                zip_path = Path(tmp) / "ffmpeg.zip"
+                _download_ffmpeg(zip_path, self._shutdown, self.emit)
+                for target in targets:
+                    if install_ffmpeg_zip(zip_path, target) and ffmpeg_ready_in(target):
+                        self._media_bin = target
                         self.emit(f"FFmpeg {FFMPEG_VERSION} terpasang di {target} (checksum terverifikasi).")
                         return
-                    raise RuntimeError("verifikasi ffmpeg -version setelah pasang gagal")
-                except Exception as exc:  # coba direktori berikutnya (fallback)
-                    last_error = exc
+                    last_error = RuntimeError(f"Pemasangan atau verifikasi FFmpeg/FFprobe gagal di {target}")
             self.emit(
                 f"WARNING: FFmpeg tidak dapat dipasang otomatis sesi ini ({last_error}); "
                 "bot tetap dijalankan, fitur yang membutuhkan ffmpeg mungkin gagal sampai sesi berikutnya.",
@@ -1755,6 +1785,8 @@ class KochRunner:
             seen.add(key)
             entries.append(entry)
 
+        if getattr(self, "_media_bin", None):
+            _add(str(self._media_bin))
         for bin_dir in self._ffmpeg_bin_dirs():
             if bin_dir.is_dir():
                 _add(str(bin_dir))
