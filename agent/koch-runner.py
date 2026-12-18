@@ -2148,7 +2148,7 @@ class KochRunner:
             try:
                 return self.panel.call("GET", "/api/agent3/project/manifest", timeout=30)
             except PanelHttpError as exc:
-                if exc.status == 401:
+                if exc.status in (401,403,409):
                     raise
                 last_exc = exc
                 self.emit(f"Permintaan manifest gagal (percobaan {attempt + 1}/3): {exc}", "stderr")
@@ -2232,16 +2232,8 @@ class KochRunner:
         manifest = self._fetch_manifest()
         files = manifest.get("files") or []
         total = int(manifest.get("total_bytes") or 0)
-        if not files and self.project_dir.is_dir() and any(self.project_dir.iterdir()):
-            if manifest.get("allow_empty_sync"):
-                # Panel membuktikan project memang dikosongkan pengguna
-                # (Hapus Semua selesai + generasi cloud kosong terkonfirmasi).
-                # Lanjutkan swap ke staging kosong agar file lama benar-benar
-                # bersih dari workspace RDP (state runtime sesi tetap
-                # dipertahankan _preserve_runtime_state seperti biasa).
-                self.emit("Manifest kosong terkonfirmasi panel (project dikosongkan pengguna); workspace RDP dibersihkan sesuai manifest.")
-            else:
-                raise RuntimeError('Manifest kosong; workspace sebelumnya dipertahankan.')
+        if not files:
+            raise RuntimeError('Manifest kosong; workspace sebelumnya dipertahankan. Periksa file project aktif.')
         if total > 1024 * 1024 * 1024:
             raise RuntimeError(f"Ukuran project ({total} byte) melebihi batas unduh agent (1 GB).")
         version_id = str(manifest.get("version_id") or "")
@@ -2290,7 +2282,7 @@ class KochRunner:
                 for attempt in range(2):
                     try:
                         self.panel.download_to(
-                            "/api/agent3/project/archive",
+                            '/api/agent3/project/archive' + (f'?version_id={version_id}' if re.fullmatch('[a-f0-9]{64}', version_id) else ''),
                             zip_path,
                             on_progress=_progress,
                             should_abort=lambda: (
@@ -2376,6 +2368,8 @@ class KochRunner:
         # Konfirmasi ke panel: workspace runner benar-benar sudah memakai
         # versi project ini, bukan sekadar manifest yang pernah diminta.
         confirmed = self._confirm_project_version(version_id, manifest.get("generation"))
+        if not confirmed and manifest.get('project_id'):
+            raise RuntimeError('Versi workspace belum dikonfirmasi panel. Start dibatalkan; salinan sebelumnya dipertahankan.')
         self._set_project_baseline(files, version_id)
         if previous.exists() and confirmed:
             shutil.rmtree(previous, ignore_errors=True)
@@ -4628,7 +4622,7 @@ class KochRunner:
                 reader.start()
                 self._bot_reader_threads.append(reader)
             threading.Thread(target=self._watcher, args=(proc,), daemon=True).start()
-            self.emit(f"Bot berhasil berjalan (pid {proc.pid}).")
+            self.emit(f"Memeriksa proses bot (pid {proc.pid})…")
 
     def write_stdin(self, text: str) -> bool:
         """Tulis teks pengguna langsung ke stdin proses bot yang berjalan.
