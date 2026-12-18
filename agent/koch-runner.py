@@ -31,7 +31,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.22.1"
+AGENT_VERSION = "1.22.2"
 # FFmpeg global sesi RDP (build Windows Gyan Doshi essentials, terpin
 # versi + SHA256). Instalasi utama dilakukan setup.ps1 ke direktori
 # mesin ini sebelum runner distart; konstanta di sini adalah jalur
@@ -2233,7 +2233,15 @@ class KochRunner:
         files = manifest.get("files") or []
         total = int(manifest.get("total_bytes") or 0)
         if not files and self.project_dir.is_dir() and any(self.project_dir.iterdir()):
-            raise RuntimeError('Manifest kosong; workspace sebelumnya dipertahankan.')
+            if manifest.get("allow_empty_sync"):
+                # Panel membuktikan project memang dikosongkan pengguna
+                # (Hapus Semua selesai + generasi cloud kosong terkonfirmasi).
+                # Lanjutkan swap ke staging kosong agar file lama benar-benar
+                # bersih dari workspace RDP (state runtime sesi tetap
+                # dipertahankan _preserve_runtime_state seperti biasa).
+                self.emit("Manifest kosong terkonfirmasi panel (project dikosongkan pengguna); workspace RDP dibersihkan sesuai manifest.")
+            else:
+                raise RuntimeError('Manifest kosong; workspace sebelumnya dipertahankan.')
         if total > 1024 * 1024 * 1024:
             raise RuntimeError(f"Ukuran project ({total} byte) melebihi batas unduh agent (1 GB).")
         version_id = str(manifest.get("version_id") or "")
