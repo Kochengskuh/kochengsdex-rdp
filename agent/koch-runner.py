@@ -739,6 +739,9 @@ def _is_runtime_state_path(rel_posix: str, creds_dirs: set[str] | None = None) -
     parts = [p for p in rel_posix.replace("\\", "/").split("/") if p and p != "."]
     if not parts or any(p.lower() in _REGENERABLE_DIRS for p in parts):
         return False
+    # Modul seperti auth/login.py atau state/store.js tetap source, bukan kunci sesi.
+    if parts[-1].lower().endswith(('.py', '.pyw', '.js', '.mjs', '.cjs', '.ts', '.jsx', '.tsx', '.sh')):
+        return False
     # Folder berisi creds.json (nama bebas) adalah direktori sesi: seluruh
     # isinya (app-state-sync-key/pre-key/sender-key/dst.) state runtime.
     if _is_under_creds_dir(rel_posix, creds_dirs):
@@ -754,7 +757,95 @@ def _is_runtime_state_path(rel_posix: str, creds_dirs: set[str] | None = None) -
     # .db lama dan user/data terakhir tampak lenyap).
     if name.endswith(("-wal", "-shm", "-journal")):
         return True
-    return name.endswith(_RUNTIME_STATE_SUFFIXES)
+    return name.endswith(_RUNTIME_STATE_SUFFIXES + ('.session', '.db3'))
+
+
+def _sqlite_header(path: Path) -> bool:
+    if path.is_symlink() or path.stat().st_size < 16:
+        return False
+    with path.open('rb') as stream:
+        return stream.read(16) == b'SQLite format 3\x00'
+
+
+def _database_references(root: Path) -> set[str]:
+    """Literal paths only. Never evaluate code, follow URLs or read outside this project."""
+    found = set()
+    pattern = re.compile(
+        r'''(?ix)(?:sqlite3?\.connect\(|(?:new\s+)?(?:sqlite3\.)?database\(|'''
+        r'''(?:database_url|db_path|database_path|db_file|storage|filename)["']?\s*[:=])'''
+        r'''\s*["']?(?:sqlite:///)?([\w./\\-]{1,240})(?:["'\s,)]|$)'''
+    )
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d.lower() not in _DELTA_EXCLUDE_DIRS | {'__pycache__'} and not _is_staging_dir_name(d)]
+        for leaf in files:
+            path = Path(base) / leaf
+            if path.suffix.lower() not in ('.py', '.js', '.ts', '.mjs', '.cjs', '.cfg', '.ini', '.toml', '.json', '.yml', '.yaml') and leaf != '.env':
+                continue
+            if path.is_symlink() or root.resolve() not in path.resolve().parents:
+                continue
+            with path.open('rb') as handle:
+                text = handle.read(256 * 1024).decode('utf-8', 'ignore')
+            for match in pattern.finditer(text):
+                rel = Path(match[1].replace('\\', '/'))
+                if rel.is_absolute() or '..' in rel.parts or not rel.parts:
+                    continue
+                for parent in (root, path.parent):
+                    candidate = parent / rel
+                    if (candidate.is_file() and not candidate.is_symlink() and root.resolve() in candidate.resolve().parents
+                            and _sqlite_header(candidate)):
+                        found.add(candidate.relative_to(root).as_posix())
+    return found
+
+
+def _stage_databases(spec_path: str, staging: str, report_path: str) -> None:
+    """Batch PowerShell -> Python. Output contains indices only, never DB contents."""
+    items = json.loads(Path(spec_path).read_text(encoding='utf-8-sig'))
+    root = Path(staging).resolve()
+    saved = []
+    for i, item in enumerate(items):
+        source = Path(item['FullName'])
+        rel = item['Relative'].replace('\\', '/')
+        dest = root / item['Source'] / rel
+        if root not in dest.resolve().parents or source.is_symlink():
+            raise ValueError('Lokasi snapshot ditolak.')
+        if source.name.lower().endswith(('-wal', '-shm', '-journal')):
+            main = source.with_name(source.name.rsplit('-', 1)[0])
+            if main.is_file() and _sqlite_header(main):
+                saved.append(i)
+                continue
+        if _sqlite_header(source):
+            _snapshot_database(source, dest)
+            saved.append(i)
+        elif rel.lower().endswith(('.db', '.db3', '.sqlite', '.sqlite3', '.session', '/creds.json')) and not source.stat().st_size:
+            raise ValueError('Database atau sesi kosong; snapshot dibatalkan.')
+    Path(report_path).write_text(json.dumps(saved), encoding='ascii')
+
+
+def _snapshot_database(source: Path, destination: Path) -> None:
+    """Gunakan transaksi SQLite, termasuk WAL; jangan memodifikasi sumber."""
+    from contextlib import closing
+    import sqlite3
+
+    deadline = time.monotonic() + 90
+    def progress(status, remaining, total):
+        if time.monotonic() > deadline:
+            raise TimeoutError('Snapshot SQLite belum stabil.')
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as td:
+        temp = Path(td) / 'snapshot'
+        with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            with closing(sqlite3.connect(temp)) as output:
+                db.backup(output, pages=256, progress=progress, sleep=0.1)
+                output.execute('PRAGMA trusted_schema=OFF')
+                output.execute('PRAGMA journal_mode=DELETE')
+                if output.execute('PRAGMA integrity_check').fetchmany(2) != [('ok',)]:
+                    raise RuntimeError('Snapshot SQLite gagal integrity_check.')
+        if not _sqlite_header(temp):
+            raise RuntimeError('Snapshot SQLite kosong.')
+        for suffix in ('-wal', '-shm', '-journal'):
+            Path(str(destination) + suffix).unlink(missing_ok=True)  # hanya staging
+        os.replace(temp, destination)
 
 
 def _installed_package_names(project_dir: Path, runtime: str) -> set[str]:
@@ -2105,8 +2196,6 @@ class KochRunner:
 
     def _download_project_files(self, entries: list[dict], staging: Path, total_files: int) -> int:
         """Unduh file tertentu (delta) ke staging dengan verifikasi SHA-256."""
-        import hashlib
-
         downloaded = 0
         for index, entry in enumerate(entries, start=1):
             rel = str(entry.get("path") or "").replace("\\", "/")
@@ -2115,7 +2204,7 @@ class KochRunner:
                 raise RuntimeError(f"Path tidak aman dalam manifest: {rel}")
             if total_files <= 50 or index % 25 == 0 or index == len(entries):
                 pct = int(index * 100 / max(1, len(entries)))
-                self.emit(f"Mengunduh file project {index}/{len(entries)} ({pct}%): {'/'.join(parts)}")
+                self.emit(f"Mengunduh file project {index}/{len(entries)} ({pct}%)")
             dest = staging.joinpath(*parts)
             digest = self.panel.download("/".join(parts), dest)
             if entry.get("sha256") and digest != entry["sha256"]:
@@ -2143,6 +2232,8 @@ class KochRunner:
         manifest = self._fetch_manifest()
         files = manifest.get("files") or []
         total = int(manifest.get("total_bytes") or 0)
+        if not files and self.project_dir.is_dir() and any(self.project_dir.iterdir()):
+            raise RuntimeError('Manifest kosong; workspace sebelumnya dipertahankan.')
         if total > 1024 * 1024 * 1024:
             raise RuntimeError(f"Ukuran project ({total} byte) melebihi batas unduh agent (1 GB).")
         version_id = str(manifest.get("version_id") or "")
@@ -2243,30 +2334,45 @@ class KochRunner:
         # Pertahankan dependency terpasang (root dan subfolder aplikasi)
         # agar Start berikutnya tidak menginstal ulang tanpa kebutuhan;
         # kecocokan manifest diperiksa ensure_deps via state-hash.
+        self._preserve_runtime_state(staging, {str(e.get('path') or '').replace('\\', '/') for e in files})
+        self._verify_restored_databases(staging)
+        self._verify_restored_sessions(staging)
         preserved: list[str] = []
         roots = [self.project_dir]
         if self.project_dir.is_dir():
             roots += [d for d in self.project_dir.iterdir() if d.is_dir() and d.name not in {"node_modules", ".venv"}]
-        for old_base in roots:
-            rel_base = old_base.relative_to(self.project_dir)
-            for dirname in ("node_modules", ".venv"):
-                carried = old_base / dirname
-                target = staging / rel_base / dirname
-                if carried.is_dir() and not target.exists():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(carried), str(target))
-                    preserved.append(str(rel_base / dirname).replace("\\", "/"))
-        self._preserve_runtime_state(
-            staging,
-            {str(entry.get("path") or "").replace("\\", "/") for entry in files},
-        )
+        previous = self.project_dir.with_name(self.project_dir.name + '.staging-old-' + uuid.uuid4().hex)
         if self.project_dir.exists():
-            shutil.rmtree(self.project_dir)
-        os.replace(staging, self.project_dir)
+            os.replace(self.project_dir, previous)
+        moved = []
+        try:
+            for old_base in roots:
+                rel_base = old_base.relative_to(self.project_dir)
+                for dirname in ('node_modules', '.venv'):
+                    carried = previous / rel_base / dirname
+                    target = staging / rel_base / dirname
+                    if carried.is_dir() and not carried.is_symlink() and not target.exists():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(carried, target)
+                        moved.append((target, carried))
+                        preserved.append((rel_base / dirname).as_posix())
+            os.replace(staging, self.project_dir)
+        except BaseException:
+            try:
+                for target, carried in reversed(moved):
+                    os.replace(target, carried)
+            finally:
+                if previous.exists() and not self.project_dir.exists():
+                    os.replace(previous, self.project_dir)
+            raise
         # Konfirmasi ke panel: workspace runner benar-benar sudah memakai
         # versi project ini, bukan sekadar manifest yang pernah diminta.
-        self._confirm_project_version(version_id, manifest.get("generation"))
+        confirmed = self._confirm_project_version(version_id, manifest.get("generation"))
         self._set_project_baseline(files, version_id)
+        if previous.exists() and confirmed:
+            shutil.rmtree(previous, ignore_errors=True)
+        elif previous.exists():
+            self.emit('Versi belum terkonfirmasi panel. Workspace sebelumnya dipertahankan.', 'stderr')
         if preserved:
             self.emit(f"Dependency sesi ini dipertahankan: {', '.join(preserved)}.")
         self.emit(
@@ -2341,7 +2447,11 @@ class KochRunner:
         # Direktori sesi aktual (folder berisi creds.json, nama bebas)
         # dipertahankan utuh — bukan hanya file creds.json-nya.
         creds_dirs = _find_creds_dirs(self.project_dir)
-        for root, dirs, filenames in os.walk(self.project_dir):
+        referenced = _database_references(self.project_dir)
+        def walk_error(exc):
+            raise RuntimeError('Pemindaian state gagal; workspace belum diganti.') from exc
+
+        for root, dirs, filenames in os.walk(self.project_dir, onerror=walk_error):
             dirs[:] = [
                 d for d in dirs
                 if d.lower() not in _REGENERABLE_DIRS and not _is_staging_dir_name(d)
@@ -2349,7 +2459,14 @@ class KochRunner:
             for name in filenames:
                 source = Path(root) / name
                 rel = source.relative_to(self.project_dir).as_posix()
-                if not _is_runtime_state_path(rel, creds_dirs):
+                if source.is_symlink() or self.project_dir.resolve() not in source.resolve().parents:
+                    continue
+                if name.lower().endswith(('-wal', '-shm', '-journal')):
+                    main = source.with_name(name.rsplit('-', 1)[0])
+                    if main.is_file() and _sqlite_header(main):
+                        continue
+                sqlite = rel in referenced or _sqlite_header(source)
+                if not sqlite and not _is_runtime_state_path(rel, creds_dirs):
                     continue
                 # State runtime dari disk (restore arsip sesi) MENANG atas
                 # salinan manifest panel — termasuk bila path-nya ada di
@@ -2358,16 +2475,19 @@ class KochRunner:
                 target = staging.joinpath(*rel.split("/"))
                 try:
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.exists():
-                        target.unlink()
-                    shutil.move(str(source), str(target))
+                    if not source.stat().st_size and target.exists() and target.stat().st_size:
+                        raise RuntimeError('State kosong tidak boleh menggantikan data project.')
+                    if sqlite:
+                        _snapshot_database(source, target)
+                    else:
+                        shutil.copy2(source, target)
+                        if _runner_sha256(source) != _runner_sha256(target):
+                            raise RuntimeError('State berubah saat disalin; deploy dibatalkan.')
                     preserved.append(rel)
                 except OSError as exc:
-                    self.emit(f"State runtime {rel} gagal dipertahankan saat deploy: {exc}", "stderr")
+                    raise RuntimeError('State gagal dipertahankan; project lama tetap utuh.') from exc
         if preserved:
-            shown = ", ".join(preserved[:10])
-            extra = f" (+{len(preserved) - 10} lainnya)" if len(preserved) > 10 else ""
-            self.emit(f"State runtime bot dipertahankan melewati deploy ({len(preserved)} file): {shown}{extra}")
+            self.emit(f"State runtime bot dipertahankan melewati deploy ({len(preserved)} file).")
         return preserved
 
     # -- delta perubahan langsung di RDP (satu watcher ringan per runner) --
@@ -2389,12 +2509,14 @@ class KochRunner:
                 continue
             if any(p.lower() in _DELTA_EXCLUDE_DIRS or _is_staging_dir_name(p) for p in parts):
                 continue
-            if _is_runtime_state_path(rel, creds_dirs):
+            if entry.get('sqlite') or _is_runtime_state_path(rel, creds_dirs):
                 continue
             target = self.project_dir.joinpath(*parts)
             try:
                 stat = target.stat()
             except OSError:
+                continue
+            if _sqlite_header(target):
                 continue
             baseline[rel] = {
                 "size": int(stat.st_size),
@@ -2414,10 +2536,14 @@ class KochRunner:
         # delta: perubahan kuncinya yang konstan tidak boleh membanjiri
         # paket delta — sesi/db disinkronkan lewat arsip persistent.
         creds_dirs = _find_creds_dirs(self.project_dir)
-        for root, dirs, filenames in os.walk(self.project_dir):
+        def incomplete(exc):
+            raise RuntimeError('Scan delta tidak lengkap; penghapusan tidak dikirim.') from exc
+
+        for root, dirs, filenames in os.walk(self.project_dir, onerror=incomplete):
             dirs[:] = [
                 d for d in dirs
-                if d.lower() not in _DELTA_EXCLUDE_DIRS and not _is_staging_dir_name(d) and not d.startswith(".fm-")
+                if d.lower() not in _DELTA_EXCLUDE_DIRS | {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
+                and not _is_staging_dir_name(d) and not d.startswith(".fm-")
             ]
             for name in filenames:
                 if name.endswith(_DELTA_TMP_SUFFIXES) or ".koch-conflict-" in name:
@@ -2428,9 +2554,8 @@ class KochRunner:
                 rel = source.relative_to(self.project_dir).as_posix()
                 if _is_runtime_state_path(rel, creds_dirs):
                     continue
-                try:
-                    stat = source.stat()
-                except OSError:
+                stat = source.stat()
+                if _sqlite_header(source):
                     continue
                 result[rel] = (int(stat.st_size), int(stat.st_mtime_ns))
         return result
@@ -4608,17 +4733,22 @@ class KochRunner:
                 if d.lower() not in _REGENERABLE_DIRS and not _is_staging_dir_name(d)
             ]
             for name in filenames:
-                if name.lower().endswith(_RUNTIME_STATE_SUFFIXES):
-                    db_files.append(Path(dirpath) / name)
+                candidate = Path(dirpath) / name
+                if candidate.is_symlink() or name.lower().endswith(('-wal', '-shm', '-journal')):
+                    continue
+                if name.lower().endswith(_RUNTIME_STATE_SUFFIXES + ('.db3',)) or _sqlite_header(candidate):
+                    db_files.append(candidate)
         if not db_files:
             return
         script = (
-            "import json,sqlite3,sys\n"
+            "import json,sqlite3,sys,pathlib\n"
             "out=[]\n"
-            "for raw in sys.argv[1:]:\n"
+            "for raw in json.load(sys.stdin):\n"
             " p=raw.replace(chr(92),'/')\n"
             " try:\n"
-            "  c=sqlite3.connect('file:'+p+'?mode=ro',uri=True)\n"
+            "  if not pathlib.Path(p).stat().st_size: raise ValueError('empty')\n"
+            "  c=sqlite3.connect(pathlib.Path(p).resolve().as_uri()+'?mode=ro',uri=True)\n"
+            "  c.execute('PRAGMA trusted_schema=OFF')\n"
             "  integrity=c.execute('PRAGMA integrity_check').fetchone()\n"
             "  tables=c.execute(\"SELECT COUNT(*) FROM sqlite_master WHERE type='table'\").fetchone()[0]\n"
             "  c.close()\n"
@@ -4629,7 +4759,7 @@ class KochRunner:
         )
         try:
             proc = subprocess.run(
-                [sys.executable, "-c", script, *[str(p) for p in db_files]],
+                [sys.executable, "-I", "-c", script], input=json.dumps([str(p) for p in db_files]),
                 capture_output=True, text=True, timeout=120,
             )
         except Exception as exc:
