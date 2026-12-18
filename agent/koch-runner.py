@@ -235,8 +235,8 @@ def detect_package_manager(project_dir: Path) -> tuple[str, str | None]:
     for pm, lockfile in (
         ("pnpm", "pnpm-lock.yaml"),
         ("yarn", "yarn.lock"),
-        ("npm", "package-lock.json"),
         ("npm", "npm-shrinkwrap.json"),
+        ("npm", "package-lock.json"),
     ):
         if (project_dir / lockfile).is_file():
             return pm, lockfile
@@ -448,13 +448,59 @@ def _has_windows_compiler() -> bool:
     return _MSVC_AVAILABLE
 
 
+def _npm_links(base: Path) -> dict[str, Path]:
+    """Rebuild links from local lock metadata only, never from ZIP symlinks."""
+    base = base.resolve()
+    pm, lock = detect_package_manager(base)
+    if pm != 'npm' or not lock:
+        return {}
+    packages = json.loads((base / lock).read_text(encoding='utf-8-sig')).get('packages', {})
+    links = {}
+    for name, item in packages.items():
+        if not item.get('link'):
+            continue
+        if not re.fullmatch(r'(?:node_modules/(?:@[\w.-]+/)?[\w.-]+/)*node_modules/(?:@[\w.-]+/)?[\w.-]+', name):
+            raise ValueError('Path link npm tidak aman.')
+        resolved = str(item.get('resolved') or '').removeprefix('file:')
+        source = (base / resolved).resolve()
+        if (any(part in ('.', '..') for part in name.split('/')) or base not in source.parents
+                or 'node_modules' in source.relative_to(base).parts or Path(resolved).is_absolute()):
+            raise ValueError('Link npm harus menuju library di dalam project.')
+        meta = source / 'package.json'
+        if not meta.is_file() or meta.is_symlink():
+            raise ValueError(f'Metadata library lokal tidak ditemukan untuk {name}.')
+        actual = json.loads(meta.read_text(encoding='utf-8-sig'))
+        expected = packages.get(resolved, {})
+        if any(expected.get(k) and expected[k] != actual.get(k) for k in ('name','version')):
+            raise ValueError(f'Metadata library lokal berbeda dari lockfile: {name}.')
+        links[name] = source
+    return links
+
+
+def _restore_npm_links(base: Path, node_exe: str) -> None:
+    base = base.resolve()
+    for name, source in _npm_links(base).items():
+        link = base / name
+        if link.parent.resolve() != link.parent or link.exists() or link.is_symlink():
+            raise RuntimeError(f'Tujuan link dependency bentrok: {name}')
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == 'nt':
+            # npm uses junctions on Windows; creating them needs no Developer Mode.
+            subprocess.run([node_exe, '-e', "require('fs').symlinkSync(process.argv[1],process.argv[2],'junction')",
+                            str(source), str(link)], cwd=base, check=True, timeout=15, capture_output=True)
+        else:
+            link.symlink_to(source, target_is_directory=True)
+        if not link.samefile(source):
+            raise RuntimeError(f'Link dependency tidak cocok: {name}')
+
+
 def deps_manifest_hash(project_dir: Path, runtime: str) -> str:
     """Hash isi manifest dependency (package/lock atau requirements/pyproject)."""
     import hashlib
 
     digest = hashlib.sha256()
     if runtime == "node":
-        names = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml"]
+        names = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", '.npmrc']
     else:
         names = ["requirements.txt", "pyproject.toml", "Pipfile"]
     for name in names:
@@ -1160,9 +1206,9 @@ def lockfile_in_sync(project_dir: Path) -> bool | None:
     generik 'exit code 1' di tengah instalasi.
     """
     pkg = project_dir / "package.json"
-    lock = project_dir / "package-lock.json"
+    lock = project_dir / "npm-shrinkwrap.json"
     if not lock.is_file():
-        lock = project_dir / "npm-shrinkwrap.json"
+        lock = project_dir / "package-lock.json"
     if not pkg.is_file() or not lock.is_file():
         return None
     try:
@@ -2996,17 +3042,17 @@ class KochRunner:
             return False
         try:
             data = json.loads(state_file.read_text(encoding="utf-8"))
-            if data.get("hash") != deps_manifest_hash(base, runtime):
+            if not isinstance(data, dict) or data.get("hash") != deps_manifest_hash(base, runtime):
                 return False
             if runtime == "node":
-                # node_modules hasil Node lain (major berbeda) tidak boleh
-                # dipakai ulang: ABI native bisa tidak cocok. State lama
-                # tanpa versi Node dianggap tidak cocok (instalasi ulang
-                # sekali) demi kebenaran.
-                recorded = data.get("node_version")
-                current = self._node_version_of(self._select_node_executable(base))
-                if not recorded or recorded != current:
+                if data.get('degraded'):
                     return False
+                identity = self._deps_cache_params('node', base)
+                if not identity['runtime_version'] or data.get('identity') != identity:
+                    return False
+                for name, source in _npm_links(base).items():
+                    if not (base / name).samefile(source):
+                        return False
             elif runtime == "python":
                 # venv dari versi Python lain tidak boleh dipakai ulang
                 # secara diam-diam (wheel/ABI native bisa tidak cocok).
@@ -3030,6 +3076,7 @@ class KochRunner:
             if runtime == "node":
                 payload["node_version"] = self._node_version_of(self._select_node_executable(base))
                 payload["platform"] = sys.platform
+                payload['identity'] = self._deps_cache_params('node', base)
             elif runtime == "python":
                 venv_py = self._venv_python(base)
                 payload["python_version"] = self._python_version_of(venv_py) if venv_py.is_file() else None
@@ -3098,8 +3145,6 @@ class KochRunner:
         base: Path,
         node_exe: str | None,
         degraded: set[str] | None = None,
-        *,
-        tolerate_load_errors: bool = False,
     ) -> tuple[str | None, list[str]]:
         """Validasi dependency Node benar-benar dapat dipakai setelah instalasi.
 
@@ -3120,9 +3165,8 @@ class KochRunner:
             manifest = json.loads((base / "package.json").read_text(encoding="utf-8", errors="ignore"))
         except (ValueError, OSError) as exc:
             return f"package.json tidak dapat dibaca untuk validasi: {exc}", []
-        deps: list[str] = []
-        for field in ("dependencies", "devDependencies"):
-            deps += [str(k) for k in (manifest.get(field) or {}).keys()]
+        required = {**(manifest.get('devDependencies') or {}), **(manifest.get('dependencies') or {})}
+        deps = [k for k in required if k not in (manifest.get('optionalDependencies') or {})]
         # optionalDependencies dipisahkan: tidak terpasangnya paket
         # opsional (mis. binary platform lain) adalah peringatan, bukan
         # kegagalan — dan tidak boleh membuat validasi selalu gagal
@@ -3148,12 +3192,28 @@ class KochRunner:
             "for(const d of (spec.required||[])){all.push({dep:d,optional:false});}\n"
             "for(const d of (spec.optional||[])){all.push({dep:d,optional:true});}\n"
             "(async()=>{\n"
-            " for(const item of all){const dep=item.dep; const dir=path.join(base,'node_modules',...dep.split('/'));\n"
+            " const data=JSON.parse(fs.readFileSync(path.join(base,'package.json'),'utf8'));\n"
+            " const specs={...data.devDependencies,...data.dependencies,...data.optionalDependencies};\n"
+            " const lock=['npm-shrinkwrap.json','package-lock.json'].map(n=>path.join(base,n)).find(p=>fs.existsSync(p));\n"
+            " const packages=lock && spec.npm ? JSON.parse(fs.readFileSync(lock,'utf8')).packages||{} : {};\n"
+            " const read=p=>JSON.parse(fs.readFileSync(p,'utf8'));\n"
+            " for(const [rel,pkg] of Object.entries(packages)){\n"
+            "  if(!rel.startsWith('node_modules/') || pkg.link || pkg.optional || pkg.peer || pkg.devOptional) continue;\n"
+            "  const dir=path.resolve(base,rel); if(!dir.startsWith(base+path.sep))throw Error('Path lockfile tidak valid');\n"
+            "  try{ const actual=read(path.join(dir,'package.json'));\n"
+            "   if((pkg.version && pkg.version!==actual.version)||(pkg.name && pkg.name!==actual.name))missing.push(rel+' (metadata berbeda)');\n"
+            "  }catch{missing.push(rel);}\n"
+            " }\n"
+            " for(const item of all){const dep=item.dep;\n"
             "  const miss=()=>{(item.optional?softMissing:missing).push(dep);};\n"
-            "  if(!fs.existsSync(path.join(dir,'package.json'))){miss();continue;}\n"
-            "  let entry=null; let restricted=false;\n"
-            "  try{entry=req.resolve(dep);}catch(e){if(e.code==='ERR_PACKAGE_PATH_NOT_EXPORTED'){restricted=true;}else{miss();continue;}}\n"
-            "  if(restricted){continue;}\n"
+            "  const meta=(req.resolve.paths(dep)||[]).filter(p=>p.startsWith(base+path.sep)).map(p=>path.join(p,dep,'package.json')).find(p=>fs.existsSync(p));\n"
+            "  if(!meta){miss();continue;}\n"
+            "  const alias=/^npm:((?:@[^/]+\\/)?[^@]+)(?:@|$)/.exec(specs[dep]);\n"
+            "  if(alias && read(meta).name!==alias[1]){miss();continue;}\n"
+            "  let entry=null;\n"
+            "  try{entry=req.resolve(dep);}catch(e){\n"
+            "   if(e.code==='ERR_PACKAGE_PATH_NOT_EXPORTED'){try{await import(dep);continue;}catch(err){(item.optional?softLoadErrors:loadErrors).push(dep+': '+err.code);continue;}}\n"
+            "   miss();continue;}\n"
             "  const failLoad=(msg)=>{(item.optional?softLoadErrors:loadErrors).push(msg);};\n"
             "  try{req(dep);}catch(e){\n"
             "   if(e.code==='ERR_REQUIRE_ESM'||e.code==='ERR_REQUIRE_ASYNC_MODULE'){\n"
@@ -3164,16 +3224,14 @@ class KochRunner:
             " console.log('VALIDATION_JSON '+JSON.stringify({missing,loadErrors,softMissing,softLoadErrors}));\n"
             "})().catch(e=>{console.log('VALIDATION_JSON '+JSON.stringify({missing:[],loadErrors:['validator: '+String((e&&e.message)||e).split('\\n')[0]],softMissing:[],softLoadErrors:[]}));});\n"
         )
-        script_path = Path(self.config.get("config_dir") or ".") / "validate-deps.js"
+        base = base.resolve()
         try:
-            script_path.parent.mkdir(parents=True, exist_ok=True)
-            script_path.write_text(script, encoding="utf-8")
             out = subprocess.run(
                 [
                     node_exe,
-                    str(script_path),
+                    '--input-type=commonjs', '-e', script, 'validate-deps',
                     str(base),
-                    json.dumps({"required": deps, "optional": optional_deps}),
+                    json.dumps({'required':deps, 'optional':optional_deps, 'npm':detect_package_manager(base)[0]=='npm'}),
                 ],
                 cwd=str(base), capture_output=True, text=True, timeout=300,
             )
@@ -3183,7 +3241,7 @@ class KochRunner:
         for line in (out.stdout or "").splitlines():
             if line.startswith("VALIDATION_JSON "):
                 result_line = line[len("VALIDATION_JSON "):]
-        if result_line is None:
+        if result_line is None or out.returncode != 0:
             snippet = ((out.stderr or "") + (out.stdout or "")).strip().splitlines()
             return "Validasi dependency tidak menghasilkan laporan: " + (snippet[-1][:300] if snippet else f"exit {out.returncode}"), []
         try:
@@ -3200,17 +3258,6 @@ class KochRunner:
         warnings += list(report.get("softLoadErrors") or [])
         if missing:
             return "Dependency tidak ditemukan di node_modules setelah instalasi: " + ", ".join(missing[:12]), warnings
-        if hard_load_errors and tolerate_load_errors:
-            # Mode restore: paket ADA di node_modules tetapi gagal dimuat
-            # (native terdegradasi saat instalasi awal — instalasi itu tetap
-            # dinyatakan sukses dan bot berjalan). Menolak restore untuk
-            # ini membuat setiap RDP baru selalu menginstal ulang.
-            warnings += [
-                f"restore: paket ada tetapi tidak dapat dimuat (didegradasi saat instalasi): {e}"
-                for e in hard_load_errors
-            ]
-            self.emit(f"Validasi restore lolos dengan {len(hard_load_errors)} paket terdegradasi (peringatan).")
-            return None, warnings
         if hard_load_errors:
             message = "Dependency gagal dimuat setelah instalasi: " + "; ".join(hard_load_errors[:6])
             native_hints = self._native_load_hints(base, node_exe, hard_load_errors)
@@ -3530,12 +3577,30 @@ class KochRunner:
         if runtime == "node":
             node_exe = self._select_node_executable(base)
             full_version = self._node_version_of(node_exe) or ""
-            parsed = parse_node_version(full_version)
-            # Kunci memakai major saja: perbedaan patch Node (22.11 vs 22.12)
-            # tidak mengubah ABI/native module — versi penuh di kunci membuat
-            # cache selalu miss antar image runner.
-            version = str(parsed[0]) if parsed else ""
+            import hashlib
             abi = self._node_abi_of(node_exe)
+            version = full_version.lstrip('v')
+            pm, lock = detect_package_manager(base)
+            try:
+                executable = self._pm_for_node(node_exe, pm)
+                if not (node_exe and executable and abi):
+                    raise ValueError('Toolchain tidak lengkap')
+                env = self._child_env()
+                env['PATH'] = str(Path(node_exe).parent) + os.pathsep + env.get('PATH','')
+                pm_version = subprocess.run([executable, '--version'], cwd=base, env=env, timeout=15,
+                                            capture_output=True, text=True, check=True).stdout.strip()
+                if not re.fullmatch(r'\d+\.\d+\.\d+[\w.+-]*', pm_version):
+                    raise ValueError('Versi package manager tidak terbaca')
+                digest = hashlib.sha256(json.dumps(['node-links-v1', manifest, pm, pm_version,
+                    env.get('NODE_ENV'),env.get('NPM_CONFIG_OMIT'),env.get('NPM_CONFIG_INSTALL_LINKS')]).encode())
+                for name, target in sorted(_npm_links(base).items()):
+                    digest.update(name.encode())
+                    digest.update((target/'package.json').read_bytes())
+                manifest = digest.hexdigest()
+                if pm == 'npm' and lock and lockfile_in_sync(base) is False:
+                    version = ''
+            except (OSError, ValueError, subprocess.SubprocessError):
+                version = ''  # no cache hit without a verified toolchain
         else:
             venv_py = self._venv_python(base)
             exe = venv_py if venv_py.is_file() else self._select_python_executable(base)
@@ -3688,13 +3753,14 @@ class KochRunner:
                     target.rename(old)
                 try:
                     shutil.move(str(extracted), str(target))
-                    if not self._deps_state_file(runtime, base).is_file():
-                        raise RuntimeError("Cache dependency tidak memuat state instalasi.")
                     node_exe = self._select_node_executable(base)
-                    # Restore menoleransi paket yang ada tetapi gagal dimuat
-                    # (degradasi native yang sama yang ditoleransi instalasi
-                    # awal) — hanya paket HILANG yang menggagalkan restore.
-                    error, _warnings = self._validate_node_deps(base, node_exe, set(), tolerate_load_errors=True)
+                    state = json.loads(self._deps_state_file(runtime,base).read_text(encoding='utf-8'))
+                    identity = self._deps_cache_params(runtime,base)
+                    if (not identity['runtime_version'] or state.get('identity') != identity
+                            or state.get('hash') != deps_manifest_hash(base,runtime)):
+                        raise RuntimeError('Fingerprint cache berbeda dari project atau toolchain aktif.')
+                    _restore_npm_links(base, node_exe)
+                    error, _warnings = self._validate_node_deps(base, node_exe)
                     if error:
                         raise RuntimeError(error)
                 except Exception:
@@ -3706,6 +3772,8 @@ class KochRunner:
             self.emit(f"Dependency {runtime} dipulihkan dari cache cloud ({count} file) tanpa instalasi ulang.")
             return True
         except Exception as exc:
+            if runtime == 'node' and not isinstance(exc, PanelHttpError):
+                self._invalid_node_cache_key = hit.get('key')
             self.emit(f"Restore cache dependency {runtime} gagal: {type(exc).__name__}: {exc}", "stderr")
             return False
         finally:
@@ -3714,7 +3782,7 @@ class KochRunner:
             except OSError:
                 pass
             shutil.rmtree(temp_root, ignore_errors=True)
-            shutil.rmtree(old, ignore_errors=True)
+            # If rollback itself failed, old is the only recoverable copy.
 
     def _watch_deps_upload(self, upload_id, state_path, archive_sha, chunk_count):
         # Pemantauan tidak menahan lock instalasi ataupun startup bot.
@@ -3873,7 +3941,10 @@ class KochRunner:
         target = base / ("node_modules" if runtime == "node" else ".venv")
         if not target.is_dir() or not self._deps_state_file(runtime, base).is_file():
             return
-        if self._deps_cache_lookup(runtime, base):
+        if runtime == 'node' and not self._deps_state_matches(runtime,base):
+            return
+        hit = self._deps_cache_lookup(runtime, base)
+        if hit and not (runtime == 'node' and hit.get('key') and hit['key'] == getattr(self,'_invalid_node_cache_key',None)):
             return  # sudah ada cache identik
         import zipfile
         from urllib.parse import urlencode
@@ -3999,8 +4070,19 @@ class KochRunner:
         if not self._install_lock.acquire(blocking=False):
             raise RuntimeError("Instalasi dependency sudah berjalan untuk project ini; tunggu selesai lalu coba lagi.")
         self._deps_fresh_installed = False
+        self._npm_rollback = None
         try:
-            self._ensure_deps_inner(runtime, base_dir)
+            try:
+                self._ensure_deps_inner(runtime, base_dir)
+            except BaseException:
+                if self._npm_rollback:
+                    target, old = self._npm_rollback
+                    if target.exists():
+                        target.rename(old.with_name('.node_modules.failed-' + uuid.uuid4().hex))
+                    old.rename(target)
+                raise
+            if self._npm_rollback:
+                shutil.rmtree(self._npm_rollback[1], ignore_errors=True)
             if getattr(self, "_deps_fresh_installed", False):
                 self.emit("Persiapan dependency selesai.")
             self.emit("Dependency siap digunakan.")
@@ -4018,9 +4100,12 @@ class KochRunner:
                 return
             pm, lockfile = detect_package_manager(base)
             self.emit(f"package.json ditemukan. Package manager: {pm} ({lockfile or 'tanpa lockfile'}).")
-            if (base / "node_modules").is_dir() and self._deps_state_matches("node", base):
-                self.emit("Dependency sudah tersedia. Melewati instalasi module.")
-                return
+            if (base / 'node_modules').is_dir() and self._deps_state_matches('node', base):
+                error, _ = self._validate_node_deps(base, self._select_node_executable(base))
+                if not error:
+                    self.emit('Dependency sudah tersedia. Melewati instalasi module.')
+                    return
+                self.emit(f'Instalasi lokal tidak valid: {error}', 'stderr')
             if self._restore_deps_cache("node", base):
                 return
             self.emit("Dependency belum lengkap atau berubah. Memeriksa instalasi...")
@@ -4047,6 +4132,7 @@ class KochRunner:
                 # agar tidak membuang waktu jaringan yang tidak relevan
                 # dengan keberhasilan instalasi.
                 npm_flags = [
+                    '--include=dev',
                     "--prefer-offline",
                     "--no-audit",
                     "--no-fund",
@@ -4122,6 +4208,12 @@ class KochRunner:
             install_started = time.monotonic()
             self.emit(f"Menginstal dependency menggunakan {label} (fase 1/2: unduh paket)...")
             cmd = base_cmd + ["--ignore-scripts"] + (npm_flags if pm == "npm" else [])
+            # npm ci replaces node_modules. Preserve it until the new install passes validation.
+            modules = base / 'node_modules'
+            if pm == 'npm' and lockfile and modules.is_dir() and not modules.is_symlink():
+                old = base / ('.node_modules.old-' + uuid.uuid4().hex)
+                modules.rename(old)
+                self._npm_rollback = (modules, old)
             try:
                 code = self._run_install_with_progress(
                     cmd, base, "node", defer_final_success=True, env=child_env
